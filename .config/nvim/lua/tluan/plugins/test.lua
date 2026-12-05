@@ -1,9 +1,8 @@
-return {
-  {
-    "nvim-neotest/neotest",
-    dependencies = { "nvim-neotest/neotest-jest" },
-    opts = function(_, opts)
-      table.insert(opts.adapters, require("neotest-jest"))
-    end,
+require("neotest").setup({
+  adapters = {
+    require("neotest-jest"),
+    require("neotest-golang")({ dap_go_enabled = false }),
   },
-}
+  status = { virtual_text = true },
+  output = { open_on_run = true },
+})

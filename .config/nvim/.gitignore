@@ -42,3 +42,6 @@ luac.out
 
 
 plugin/packer_compiled.lua
+
+# machine-local plugins
+lua/tluan/plugins/local.lua

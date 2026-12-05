@@ -1,248 +1,340 @@
--- return {
--- 	"nvim-java/nvim-java",
--- 	config = function()
--- 		require("java").setup()
--- 		require("lspconfig").jdtls.setup({})
--- 	end,
--- }
--- https://github.com/nvim-java/nvim-java?tab=readme-ov-file
-return {
-  "mfussenegger/nvim-jdtls",
-  dependencies = { "folke/which-key.nvim" },
-  ft = { "java" },
-  opts = function()
-    local cmd = { vim.fn.exepath("jdtls") }
-    if LazyVim.has("mason.nvim") then
-      local lombok_jar = vim.fn.expand("$MASON/share/jdtls/lombok.jar")
-      table.insert(cmd, string.format("--jvm-arg=-javaagent:%s", lombok_jar))
+-- Java via nvim-jdtls (replaces the LazyVim-based spec). Mason provides jdtls + lombok.
+-- Bazel workspaces have no pom/gradle for jdtls to import:
+-- :BazelJdtlsSync runs scripts/bazel_jdtls/sync.py, which writes an Eclipse .project/.classpath
+-- per Bazel package (git-excluded locally) that jdtls then imports from the workspace root.
+local root_markers = { "mvnw", "gradlew", "settings.gradle", "settings.gradle.kts", ".git", "pom.xml", "build.gradle" }
+local bazel_markers = { "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel" }
+local sync_script = vim.fn.stdpath("config") .. "/scripts/bazel_jdtls/sync.py"
+local bazel_manifest = ".nvim-jdtls-projects"
+local attach_jdtls, bazel_autosync -- forward declarations (they call each other)
+
+local function bazel_root(path)
+  return vim.fs.root(path, bazel_markers)
+end
+
+local function java_major(home)
+  local release = home and home ~= "" and (home .. "/release")
+  if release and vim.uv.fs_stat(release) then
+    for _, line in ipairs(vim.fn.readfile(release)) do
+      local v = line:match('^JAVA_VERSION="(%d+)')
+      if v then
+        return tonumber(v)
+      end
     end
-    return {
-      root_dir = function(path)
-        return vim.fs.root(path, vim.lsp.config.jdtls.root_markers)
-      end,
+  end
+end
 
-      -- How to find the project name for a given root dir.
-      project_name = function(root_dir)
-        return root_dir and vim.fs.basename(root_dir)
-      end,
+local function jdk_homes()
+  local homes = { vim.env.JAVA_HOME }
+  vim.list_extend(homes, vim.fn.glob(vim.fn.expand("~/.sdkman/candidates/java/*"), false, true))
+  vim.list_extend(homes, vim.fn.glob("/opt/homebrew/opt/openjdk*/libexec/openjdk.jdk/Contents/Home", false, true))
+  vim.list_extend(homes, vim.fn.glob("/Library/Java/JavaVirtualMachines/*/Contents/Home", false, true))
+  return homes
+end
 
-      -- Where are the config and workspace dirs for a project?
-      jdtls_config_dir = function(project_name)
-        return vim.fn.stdpath("cache") .. "/jdtls/" .. project_name .. "/config"
-      end,
-      jdtls_workspace_dir = function(project_name)
-        return vim.fn.stdpath("cache") .. "/jdtls/" .. project_name .. "/workspace"
-      end,
+-- First JDK whose major version satisfies pred.
+local function find_jdk(pred)
+  for _, home in ipairs(jdk_homes()) do
+    local v = java_major(home)
+    if v and pred(v) then
+      return home
+    end
+  end
+end
 
-      -- How to run jdtls. This can be overridden to a full java command-line
-      -- if the Python wrapper script doesn't suffice.
-      cmd = cmd,
-      full_cmd = function(opts)
-        local fname = vim.api.nvim_buf_get_name(0)
-        local root_dir = opts.root_dir(fname)
-        local project_name = opts.project_name(root_dir)
-        local cmd = vim.deepcopy(opts.cmd)
-        if project_name then
-          vim.list_extend(cmd, {
-            "-configuration",
-            opts.jdtls_config_dir(project_name),
-            "-data",
-            opts.jdtls_workspace_dir(project_name),
-          })
-        end
-        return cmd
-      end,
+-- Project runtime: Bazel builds with --java_runtime_version=21.
+local jdk21 = function()
+  return find_jdk(function(v)
+    return v == 21
+  end)
+end
+-- jdtls itself (2026 builds) needs Java 25+ to start; with an older JDK it exits code 13.
+local jdtls_java = function()
+  local home = find_jdk(function(v)
+    return v >= 25
+  end)
+  return home and (home .. "/bin/java")
+end
 
-      -- These depend on nvim-dap, but can additionally be disabled by setting false here.
-      dap = { hotcodereplace = "auto", config_overrides = {} },
-      -- Can set this to false to disable main class scan, which is a performance killer for large project
-      dap_main = {},
-      test = true,
-      settings = {
-        java = {
-          inlayHints = {
-            parameterNames = {
-              enabled = "all",
-            },
-          },
-          format = {
-            enabled = true,
-            settings = {
-              url = vim.fn.expand("~/.config/nvim/eclipse-java-google-style.xml"),
-              profile = "GoogleStyle", -- Name of the profile defined in the XML file
-            },
-          },
+local function jdtls_cmd(root_dir, is_bazel)
+  local cmd = { vim.fn.exepath("jdtls") }
+  local java = jdtls_java()
+  if java then
+    table.insert(cmd, "--java-executable=" .. java)
+  else
+    vim.notify("jdtls needs a JDK >= 25 to run (brew install openjdk)", vim.log.levels.WARN)
+  end
+  local lombok = (vim.env.MASON or (vim.fn.stdpath("data") .. "/mason")) .. "/share/jdtls/lombok.jar"
+  if vim.uv.fs_stat(lombok) then
+    table.insert(cmd, "--jvm-arg=-javaagent:" .. lombok)
+  end
+  if is_bazel then
+    -- Monorepo: ~200 Eclipse projects
+    vim.list_extend(cmd, { "--jvm-arg=-Xmx6g", "--jvm-arg=-XX:+UseParallelGC" })
+  end
+  local project = root_dir and vim.fs.basename(root_dir)
+  if project then
+    -- Only -data: the mason wrapper supplies its own OSGi -configuration (an empty dir makes jdtls exit 13).
+    -- The workspace persists, so reopening reuses the imported projects + index instead of a cold import.
+    vim.list_extend(cmd, { "-data", vim.fn.stdpath("cache") .. "/jdtls/" .. project .. "/workspace" })
+  end
+  return cmd
+end
+
+function attach_jdtls(buf)
+  if vim.fn.executable("jdtls") == 0 then
+    vim.notify("jdtls not found (installing via Mason?)", vim.log.levels.WARN)
+    return
+  end
+  local root_dir = bazel_root(buf)
+  local is_bazel = root_dir ~= nil
+  if is_bazel then
+    bazel_autosync(root_dir)
+  else
+    root_dir = vim.fs.root(buf, root_markers)
+  end
+  local jdk = jdk21()
+  local settings = {
+    java = {
+      inlayHints = { parameterNames = { enabled = "all" } },
+      format = { enabled = true },
+      signatureHelp = { enabled = true },
+      contentProvider = { preferred = "fernflower" },
+      configuration = {
+        updateBuildConfiguration = "automatic",
+        runtimes = jdk and { { name = "JavaSE-21", path = jdk, default = true } } or nil,
+      },
+      import = {
+        exclusions = {
+          "**/node_modules/**",
+          "**/.metadata/**",
+          "**/archetype-resources/**",
+          "**/META-INF/maven/**",
+          "**/bazel-*/**",
+          "**/bazel-*",
+          -- bazel-<repo> resolves into the output base; its execroot links back to the sources.
+          "**/_bazel_*/**",
+          "**/execroot/**",
+          "**/.bazelbsp/**",
+          "**/.*-bazel-central-registry/**",
+          "**/.worktrees/**",
+          "**/.git/**",
+        },
+        maven = { enabled = not is_bazel },
+        gradle = { enabled = not is_bazel },
+      },
+      eclipse = { downloadSources = true },
+      maven = { downloadSources = true },
+      references = { includeDecompiledSources = true },
+      completion = {
+        favoriteStaticMembers = {
+          "org.junit.jupiter.api.Assertions.*",
+          "org.mockito.Mockito.*",
+          "org.mockito.ArgumentMatchers.*",
+          "org.assertj.core.api.Assertions.*",
         },
       },
-    }
-  end,
-  config = function(_, opts)
-    -- Find the extra bundles that should be passed on the jdtls command-line
-    -- if nvim-dap is enabled with java debug/test.
-    local bundles = {} ---@type string[]
-    if LazyVim.has("mason.nvim") then
-      local mason_registry = require("mason-registry")
-      if opts.dap and LazyVim.has("nvim-dap") and mason_registry.is_installed("java-debug-adapter") then
-        bundles = vim.fn.glob("$MASON/share/java-debug-adapter/com.microsoft.java.debug.plugin-*jar", false, true)
-        -- java-test also depends on java-debug-adapter.
-        if opts.test and mason_registry.is_installed("java-test") then
-          vim.list_extend(bundles, vim.fn.glob("$MASON/share/java-test/*.jar", false, true))
-        end
+    },
+  }
+  -- Import settings must be in init_options: nvim-jdtls only sends `settings` after initialize,
+  -- too late for the initial project import (gradle/maven/exclusions would be ignored).
+  require("jdtls").start_or_attach({
+    cmd = jdtls_cmd(root_dir, is_bazel),
+    root_dir = root_dir,
+    capabilities = require("blink.cmp").get_lsp_capabilities(),
+    settings = settings,
+    init_options = { settings = settings },
+  }, { bufnr = buf })
+end
+
+-- Bazel -> Eclipse project sync, cached:
+--  * jdtls' -data workspace persists, so reopening reuses the import + index (no cold start).
+--  * projects are only regenerated when missing, or when a BUILD/.bzl/MODULE/maven lock file is
+--    newer than the last sync (checked async, once per nvim session per workspace).
+--  * jdtls is restarted only if the sync actually changed a .project/.classpath.
+local sync_running = {}
+
+local function restart_jdtls()
+  local bufs = {}
+  for _, client in ipairs(vim.lsp.get_clients({ name = "jdtls" })) do
+    vim.list_extend(bufs, vim.tbl_keys(client.attached_buffers))
+    client:stop()
+  end
+  vim.defer_fn(function()
+    for _, b in ipairs(bufs) do
+      if vim.api.nvim_buf_is_valid(b) then
+        attach_jdtls(b)
       end
     end
-    local function attach_jdtls()
-      local fname = vim.api.nvim_buf_get_name(0)
-      local Util = require("lazyvim.util")
+  end, 1500)
+  return #bufs > 0
+end
 
-      -- This is the same as in lspconfig.server_configurations.jdtls, but avoids
-      -- needing to require that when this module loads.
-      local java_filetypes = { "java" }
-
-      -- Utility function to extend or override a config table, similar to the way
-      -- that Plugin.opts works.
-      ---@param config table
-      ---@param custom function | table | nil
-      local function extend_or_override(config, custom, ...)
-        if type(custom) == "function" then
-          config = custom(config, ...) or config
-        elseif custom then
-          config = vim.tbl_deep_extend("force", config, custom) --[[@as table]]
+local function bazel_sync(root, targets)
+  if sync_running[root] then
+    vim.notify("BazelJdtlsSync already running", vim.log.levels.WARN)
+    return
+  end
+  sync_running[root] = true
+  local cmd = { "python3", sync_script, "--repo", root }
+  vim.list_extend(cmd, targets or {})
+  vim.notify("BazelJdtlsSync: bazel is building the classpath (background)...")
+  local lines = {}
+  vim.system(cmd, {
+    cwd = root,
+    text = true,
+    stderr = function(_, data)
+      for l in (data or ""):gmatch("[^\n]+") do
+        table.insert(lines, l)
+        if l:match("^%[bazel%-jdtls%]") then
+          vim.schedule(function()
+            vim.notify(l)
+          end)
         end
-        return config
       end
+    end,
+  }, function(res)
+    vim.schedule(function()
+      sync_running[root] = nil
+      if res.code ~= 0 then
+        vim.notify(
+          "BazelJdtlsSync failed:\n" .. table.concat(vim.list_slice(lines, #lines - 15), "\n"),
+          vim.log.levels.ERROR
+        )
+        return
+      end
+      local changed = tonumber((res.stdout or ""):match("CHANGED=(%d+)")) or 1
+      if changed > 0 and restart_jdtls() then
+        vim.notify("BazelJdtlsSync: projects changed, jdtls restarted")
+      else
+        vim.notify("BazelJdtlsSync: done" .. (changed == 0 and " (no changes)" or ""))
+      end
+    end)
+  end)
+end
 
-      -- Configuration can be augmented and overridden by opts.jdtls
-      local config = extend_or_override({
-        cmd = opts.full_cmd(opts),
-        root_dir = opts.root_dir(fname),
-        init_options = {
-          bundles = bundles,
-        },
-        settings = opts.settings,
-        -- enable CMP capabilities
-        capabilities = LazyVim.has("blink.cmp") and require("blink.cmp").get_lsp_capabilities() or LazyVim.has(
-          "cmp-nvim-lsp"
-        ) and require("cmp_nvim_lsp").default_capabilities() or nil,
-      }, opts.jdtls)
+local autosync_checked = {}
 
-      -- Existing server will be reused if the root_dir matches.
-      require("jdtls").start_or_attach(config)
-      -- not need to require("jdtls.setup").add_commands(), start automatically adds commands
+function bazel_autosync(root)
+  if autosync_checked[root] then
+    return
+  end
+  autosync_checked[root] = true
+  local manifest = root .. "/" .. bazel_manifest
+  if not vim.uv.fs_stat(manifest) then
+    bazel_sync(root)
+    return
+  end
+  -- find(1) does not follow the bazel-* symlinks; prune the heavy dirs anyway.
+  local find = {
+    "find",
+    root,
+    "(",
+    "-name",
+    "bazel-*",
+    "-o",
+    "-name",
+    "node_modules",
+    "-o",
+    "-name",
+    ".git",
+    "-o",
+    "-name",
+    ".worktrees",
+    "-o",
+    "-name",
+    ".*-bazel-central-registry",
+    "-o",
+    "-name",
+    ".jdtls-bin",
+    ")",
+    "-prune",
+    "-o",
+    "(",
+    "-name",
+    "BUILD.bazel",
+    "-o",
+    "-name",
+    "BUILD",
+    "-o",
+    "-name",
+    "MODULE.bazel",
+    "-o",
+    "-name",
+    "maven_install.json",
+    "-o",
+    "-name",
+    "*.bzl",
+    ")",
+    "-newer",
+    manifest,
+    "-print",
+    "-quit",
+  }
+  vim.system(find, { text = true }, function(res)
+    local stale = vim.trim(res.stdout or "")
+    if stale ~= "" then
+      vim.schedule(function()
+        vim.notify("Bazel build files changed (" .. vim.fn.fnamemodify(stale, ":~:.") .. "), re-syncing jdtls projects")
+        bazel_sync(root)
+      end)
     end
+  end)
+end
 
-    -- Attach the jdtls for each java buffer. HOWEVER, this plugin loads
-    -- depending on filetype, so this autocmd doesn't run for the first file.
-    -- For that, we call directly below.
-    vim.api.nvim_create_autocmd("FileType", {
-      pattern = { "java" },
-      callback = attach_jdtls,
-    })
+-- :BazelJdtlsSync [target patterns]  (default //...)
+vim.api.nvim_create_user_command("BazelJdtlsSync", function(opts)
+  local root = bazel_root(vim.api.nvim_buf_get_name(0)) or bazel_root(vim.fn.getcwd())
+  if not root then
+    vim.notify("Not inside a Bazel workspace", vim.log.levels.ERROR)
+    return
+  end
+  bazel_sync(root, opts.fargs)
+end, { nargs = "*", desc = "Generate Eclipse projects from Bazel for jdtls" })
 
-    -- Setup keymap and dap after the lsp is fully attached.
-    -- https://github.com/mfussenegger/nvim-jdtls#nvim-dap-configuration
-    -- https://neovim.io/doc/user/lsp.html#LspAttach
-    vim.api.nvim_create_autocmd("LspAttach", {
-      callback = function(args)
-        local client = vim.lsp.get_client_by_id(args.data.client_id)
-        if client and client.name == "jdtls" then
-          local wk = require("which-key")
-          wk.add({
-            {
-              mode = "n",
-              buffer = args.buf,
-              { "<leader>cx", group = "extract" },
-              { "<leader>cxv", require("jdtls").extract_variable_all, desc = "Extract Variable" },
-              { "<leader>cxc", require("jdtls").extract_constant, desc = "Extract Constant" },
-              { "<leader>cgs", require("jdtls").super_implementation, desc = "Goto Super" },
-              { "<leader>cgS", require("jdtls.tests").goto_subjects, desc = "Goto Subjects" },
-              { "<leader>co", require("jdtls").organize_imports, desc = "Organize Imports" },
-            },
-          })
-          wk.add({
-            {
-              mode = "x",
-              buffer = args.buf,
-              { "<leader>cx", group = "extract" },
-              {
-                "<leader>cxm",
-                [[<ESC><CMD>lua require('jdtls').extract_method(true)<CR>]],
-                desc = "Extract Method",
-              },
-              {
-                "<leader>cxv",
-                [[<ESC><CMD>lua require('jdtls').extract_variable_all(true)<CR>]],
-                desc = "Extract Variable",
-              },
-              {
-                "<leader>cxc",
-                [[<ESC><CMD>lua require('jdtls').extract_constant(true)<CR>]],
-                desc = "Extract Constant",
-              },
-            },
-          })
+local group = vim.api.nvim_create_augroup("TluanJava", { clear = true })
 
-          if LazyVim.has("mason.nvim") then
-            local mason_registry = require("mason-registry")
-            if opts.dap and LazyVim.has("nvim-dap") and mason_registry.is_installed("java-debug-adapter") then
-              -- custom init for Java debugger
-              require("jdtls").setup_dap(opts.dap)
-              if opts.dap_main then
-                require("jdtls.dap").setup_dap_main_class_configs(opts.dap_main)
-              end
+vim.api.nvim_create_autocmd("FileType", {
+  group = group,
+  pattern = "java",
+  callback = function(ev)
+    -- IntelliJ-style indent, no format on save
+    vim.bo[ev.buf].tabstop = 4
+    vim.bo[ev.buf].shiftwidth = 4
+    vim.bo[ev.buf].softtabstop = 4
+    vim.bo[ev.buf].expandtab = true
+    vim.b[ev.buf].disable_autoformat = true
+    attach_jdtls(ev.buf)
+  end,
+})
 
-              -- Java Test require Java debugger to work
-              if opts.test and mason_registry.is_installed("java-test") then
-                -- custom keymaps for Java test runner (not yet compatible with neotest)
-                wk.add({
-                  {
-                    mode = "n",
-                    buffer = args.buf,
-                    { "<leader>t", group = "test" },
-                    {
-                      "<leader>tt",
-                      function()
-                        require("jdtls.dap").test_class({
-                          config_overrides = type(opts.test) ~= "boolean" and opts.test.config_overrides or nil,
-                        })
-                      end,
-                      desc = "Run All Test",
-                    },
-                    {
-                      "<leader>tr",
-                      function()
-                        require("jdtls.dap").test_nearest_method({
-                          config_overrides = type(opts.test) ~= "boolean" and opts.test.config_overrides or nil,
-                        })
-                      end,
-                      desc = "Run Nearest Test",
-                    },
-                    { "<leader>tT", require("jdtls.dap").pick_test, desc = "Run Test" },
-                  },
-                })
-              end
-            end
-          end
-
-          -- User can set additional keymaps in opts.on_attach
-          if opts.on_attach then
-            opts.on_attach(args)
-          end
-        end
-      end,
-    })
-
-    -- Avoid race condition by calling attach the first time, since the autocmd won't fire.
-    attach_jdtls()
-
-    -- IntelliJ-style Java indent: 4 spaces, disable format on save
-    vim.api.nvim_create_autocmd("FileType", {
-      pattern = "java",
-      callback = function()
-        vim.opt_local.tabstop = 4
-        vim.opt_local.shiftwidth = 4
-        vim.opt_local.softtabstop = 4
-        vim.b.autoformat = false
-      end,
+vim.api.nvim_create_autocmd("LspAttach", {
+  group = group,
+  callback = function(args)
+    local client = vim.lsp.get_client_by_id(args.data.client_id)
+    if not (client and client.name == "jdtls") then
+      return
+    end
+    local jdtls = require("jdtls")
+    require("which-key").add({
+      {
+        mode = "n",
+        buffer = args.buf,
+        { "<leader>cx", group = "extract" },
+        { "<leader>cxv", jdtls.extract_variable_all, desc = "Extract Variable" },
+        { "<leader>cxc", jdtls.extract_constant, desc = "Extract Constant" },
+        { "<leader>cgs", jdtls.super_implementation, desc = "Goto Super" },
+        { "<leader>cgS", require("jdtls.tests").goto_subjects, desc = "Goto Subjects" },
+        { "<leader>co", jdtls.organize_imports, desc = "Organize Imports" },
+      },
+      {
+        mode = "x",
+        buffer = args.buf,
+        { "<leader>cx", group = "extract" },
+        { "<leader>cxm", [[<Esc><Cmd>lua require('jdtls').extract_method(true)<CR>]], desc = "Extract Method" },
+        { "<leader>cxv", [[<Esc><Cmd>lua require('jdtls').extract_variable_all(true)<CR>]], desc = "Extract Variable" },
+        { "<leader>cxc", [[<Esc><Cmd>lua require('jdtls').extract_constant(true)<CR>]], desc = "Extract Constant" },
+      },
     })
   end,
-}
+})
